@@ -543,8 +543,27 @@ async function handle(req, env) {
         await saveUser(env, user);
         await env.KV.put(`credits_used:${user.hash}`,
           String((await creditsUsedOf(env, user.hash)) + cost));
-        await logUsage(env, user.email, { tool, category, cost, balance_after: user.credits, via: sess ? "website" : "api" });
+        await logUsage(env, user.email, { tool, category, cost, status: "success", balance_after: user.credits, via: sess ? "website" : "api" });
         return json({ ok: true, tool, category, count, credit_cost: cost, credits_remaining: user.credits });
+      }
+
+      // POST /v1/credits/refund {tool,category,count} — failed conversion:
+      // credits are charged only on success; this records the refund in
+      // history (status "refunded", cost 0) without touching the balance.
+      if (path === "/v1/credits/refund" && req.method === "POST") {
+        const sess = await authSession(req, env);
+        const user = sess?.user || await auth(req, env);
+        if (!user) return err(401, "unauthorized", "Please log in or provide a valid Bearer API key.");
+        const b = await req.json().catch(() => ({}));
+        const category = String(b.category || "text").toLowerCase();
+        if (!(category in CREDIT_COSTS))
+          return err(400, "invalid_category", "Category must be one of: text, document, image, audio, video.");
+        const tool = String(b.tool || "website-conversion").slice(0, 80);
+        await logUsage(env, user.email, { tool, category, cost: 0, status: "refunded",
+          balance_after: user.credits ?? 0, via: sess ? "website" : "api" });
+        return json({ ok: true, status: "refunded", credit_cost: 0,
+          credits_remaining: user.credits ?? 0,
+          message: "Failed conversions are never charged. No credits were deducted." });
       }
 
       // POST /v1/keys  {email} -> free key (shown once)
@@ -640,7 +659,7 @@ async function handle(req, env) {
         await saveUser(env, user);
         await env.KV.put(`credits_used:${user.hash}`,
           String((await creditsUsedOf(env, user.hash)) + cost));
-        await logUsage(env, user.email, { tool: pair, category: cost >= 5 ? "video" : cost === 3 ? "audio" : cost === 2 ? "image" : "text", cost, balance_after: user.credits, via: "api" });
+        await logUsage(env, user.email, { tool: pair, category: cost >= 5 ? "video" : cost === 3 ? "audio" : cost === 2 ? "image" : "text", cost, status: "success", balance_after: user.credits, via: "api" });
         return json({ job_id: id, status: "done", from, to, credit_cost: cost,
           credits_remaining: user.credits,
           download_url: `/v1/jobs/${id}/download` }, 201);
