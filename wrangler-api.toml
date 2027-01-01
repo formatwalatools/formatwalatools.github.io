@@ -12,4 +12,4 @@ ENVIRONMENT = "production"
 # Google Sign-In OAuth Client ID (public, not a secret).
 # Replace with the real ID from Google Cloud Console to enable Google login;
 # the same ID goes in the website signup/login pages. See formatwala-api/README.md.
-GOOGLE_CLIENT_ID = "518761329923-2f1a5c7nfr2cq8d3l4h55g8m5p3h0c5e.apps.googleusercontent.com"
+GOOGLE_CLIENT_ID = "1094260222302-k1tkl9alvug3645vaq1c2ki042lq032m.apps.googleusercontent.com"
