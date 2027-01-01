@@ -1,14 +1,36 @@
 // FormatWala API MVP — Cloudflare Worker (no dependencies)
-// Secure keys (SHA-256 hash only), plan limits, monthly usage, rate limits.
+// Secure keys (SHA-256 hash only), credit balance, rate limits.
 // Honest scope: text/data conversions server-side. Image/audio/video need
 // WASM or an external engine — returned as 422, never faked.
 
 export const PLANS = {
-  free:    { priceInr: 0,   monthly: 100,   maxFileMB: 5,   ratePerMin: 10 },
-  starter: { priceInr: 199, monthly: 1000,  maxFileMB: 25,  ratePerMin: 60 },
-  growth:  { priceInr: 499, monthly: 5000,  maxFileMB: 100, ratePerMin: 300 },
-  scale:   { priceInr: 999, monthly: 15000, maxFileMB: 100, ratePerMin: 1000 },
+  free:         { label: "Free Trial",   maxFileMB: 5,   ratePerMin: 10 },
+  subscription: { label: "Subscription", maxFileMB: 100, ratePerMin: 300 },
+  payg:         { label: "Pay As You Go",maxFileMB: 100, ratePerMin: 300 },
+  enterprise:   { label: "Enterprise",   maxFileMB: 500, ratePerMin: 1000 },
 };
+export const FREE_TRIAL_CREDITS = 100;
+// 1 credit = 1 standard conversion. Heavy work costs more credits.
+export const CREDIT_COSTS = { text: 1, document: 1, image: 2, audio: 3, video: 5 };
+export function creditCost(from, to) {
+  const video = ["mp4","webm","mov","m4v","mkv","avi","gif"];
+  const audio = ["mp3","wav","ogg","m4a","aac","flac"];
+  const image = ["png","jpg","jpeg","webp","bmp","svg","ico","tiff","heic"];
+  if (video.includes(from) || video.includes(to)) return CREDIT_COSTS.video;
+  if (audio.includes(from) || audio.includes(to)) return CREDIT_COSTS.audio;
+  if (image.includes(from) || image.includes(to)) return CREDIT_COSTS.image;
+  return CREDIT_COSTS.text;
+}
+export const SUBSCRIPTIONS = [
+  { credits: 500,  monthlyInr: 149 },
+  { credits: 1500, monthlyInr: 349 },
+  { credits: 5000, monthlyInr: 899 },
+]; // yearly = 20% off monthly price x 12
+export const PACKS = [
+  { id: "payg_250",  credits: 250,  priceInr: 99 },
+  { id: "payg_1000", credits: 1000, priceInr: 299 },
+  { id: "payg_3000", credits: 3000, priceInr: 699 },
+]; // pay-as-you-go credits roll over, never expire while account active
 
 export const SUPPORTED = [
   "csv->json", "json->csv", "json->xml", "xml->json",
@@ -27,7 +49,6 @@ function randomKey() {
   const a = new Uint8Array(24); crypto.getRandomValues(a);
   return "fw_live_" + [...a].map(b => b.toString(16).padStart(2, "0")).join("");
 }
-function monthKey(d = new Date()) { return d.toISOString().slice(0, 7); } // YYYY-MM UTC
 
 function json(body, status = 200, extra = {}) {
   return new Response(JSON.stringify(body), {
@@ -185,8 +206,12 @@ async function checkRate(env, hash, plan) {
   await env.KV.put(k, String(n + 1), { expirationTtl: 120 });
   return true;
 }
-async function usageOf(env, hash) {
-  return parseInt((await env.KV.get(`usage:${hash}:${monthKey()}`)) || "0", 10);
+async function creditsUsedOf(env, hash) {
+  return parseInt((await env.KV.get(`credits_used:${hash}`)) || "0", 10);
+}
+async function saveUser(env, user) {
+  await env.KV.put(`key:${user.hash}`, JSON.stringify({
+    email: user.email, plan: user.plan, credits: user.credits, created: user.created }));
 }
 
 export default {
@@ -197,6 +222,9 @@ export default {
     try {
       if (path === "/" || path === "/v1") {
         return json({ name: "FormatWala API", version: "v1", status: "mvp",
+          pricing: { free_trial_credits: FREE_TRIAL_CREDITS, credit_costs: CREDIT_COSTS,
+            subscriptions: SUBSCRIPTIONS, yearly_discount_percent: 20, packs: PACKS,
+            enterprise: "custom" },
           plans: PLANS, supported_conversions: SUPPORTED,
           note: "Image/audio/video conversions need WASM/external engine — not in MVP, returns 422." });
       }
@@ -210,9 +238,9 @@ export default {
         if (await env.KV.get(`email:${e}`))
           return err(409, "email_exists", "Key already exists for this email. Use rotate if lost.");
         const key = randomKey(), hash = await sha256Hex(key);
-        await env.KV.put(`key:${hash}`, JSON.stringify({ email: e, plan: "free", created: new Date().toISOString() }));
+        await env.KV.put(`key:${hash}`, JSON.stringify({ email: e, plan: "free", credits: FREE_TRIAL_CREDITS, created: new Date().toISOString() }));
         await env.KV.put(`email:${e}`, hash);
-        return json({ api_key: key, plan: "free", monthly_limit: PLANS.free.monthly,
+        return json({ api_key: key, plan: "free", credits: FREE_TRIAL_CREDITS,
           warning: "Save this key now — only its hash is stored, it cannot be shown again." }, 201);
       }
 
@@ -222,26 +250,40 @@ export default {
         return err(429, "rate_limited", `Rate limit ${PLANS[user.plan].ratePerMin}/min for ${user.plan} plan`, { retry_after_seconds: 60 });
 
       if (path === "/v1/usage" && req.method === "GET") {
-        const used = await usageOf(env, user.hash);
-        return json({ plan: user.plan, month: monthKey(), used,
-          limit: PLANS[user.plan].monthly, remaining: Math.max(0, PLANS[user.plan].monthly - used) });
+        return json({ plan: user.plan, credits_remaining: user.credits ?? 0,
+          credits_used_total: await creditsUsedOf(env, user.hash),
+          credit_costs: CREDIT_COSTS });
       }
 
       if (path === "/v1/keys/rotate" && req.method === "POST") {
         const key = randomKey(), hash = await sha256Hex(key);
-        await env.KV.put(`key:${hash}`, JSON.stringify({ email: user.email, plan: user.plan, created: new Date().toISOString() }));
+        await env.KV.put(`key:${hash}`, JSON.stringify({ email: user.email, plan: user.plan, credits: user.credits ?? 0, created: user.created }));
         await env.KV.put(`email:${user.email}`, hash);
         await env.KV.delete(`key:${user.hash}`);
         return json({ api_key: key, plan: user.plan, warning: "Old key revoked. Save the new key now." });
       }
 
       if (path === "/v1/billing/upgrade" && req.method === "POST") {
-        const { plan } = await req.json().catch(() => ({}));
-        if (!PLANS[plan] || plan === "free") return err(400, "invalid_plan", "Choose starter, growth or scale");
-        // Razorpay-ready placeholder: create subscription/order here once
-        // Razorpay account + KYC + webhook secret exist. Honest not-live.
-        return json({ status: "not_live", plan, price_inr: PLANS[plan].priceInr,
-          message: "Payments not live yet. Razorpay integration pending merchant KYC. No charge made." }, 501);
+        const b = await req.json().catch(() => ({}));
+        let offer = null;
+        if (b.type === "pack") {
+          const pack = PACKS.find(x => x.id === b.pack);
+          if (pack) offer = { type: "pack", pack: pack.id, credits: pack.credits, price_inr: pack.priceInr };
+        } else if (b.type === "subscription") {
+          const sub = SUBSCRIPTIONS.find(x => x.credits === b.credits);
+          if (sub) {
+            const yearly = b.billing === "yearly";
+            offer = { type: "subscription", credits_per_month: sub.credits,
+              billing: yearly ? "yearly" : "monthly",
+              price_inr: yearly ? Math.round(sub.monthlyInr * 12 * 0.8) : sub.monthlyInr };
+          }
+        }
+        if (!offer) return err(400, "invalid_offer",
+          "Choose {type:'pack',pack:'payg_250|payg_1000|payg_3000'} or {type:'subscription',credits:500|1500|5000,billing:'monthly|yearly'}");
+        // Razorpay-ready placeholder: create order/subscription + webhook credit
+        // top-up here once Razorpay account + KYC + webhook secret exist.
+        return json({ status: "not_live", ...offer,
+          message: "Payments not live yet. Razorpay integration pending merchant KYC. No charge made, no credits added." }, 501);
       }
 
       if (path === "/v1/convert" && req.method === "POST") {
@@ -252,10 +294,12 @@ export default {
         const plan = PLANS[user.plan];
         if (file.size > plan.maxFileMB * 1024 * 1024)
           return err(413, "file_too_large", `${user.plan} plan max ${plan.maxFileMB}MB`, { upgrade: "/v1/billing/upgrade" });
-        const used = await usageOf(env, user.hash);
-        if (used >= plan.monthly)
-          return err(402, "monthly_limit_reached", `Free/plan limit ${plan.monthly}/month reached`, { used, upgrade: "/v1/billing/upgrade" });
         const from = (file.name.split(".").pop() || "").toLowerCase();
+        const cost = creditCost(from, to);
+        if ((user.credits ?? 0) < cost)
+          return err(402, "credits_exhausted",
+            `Not enough credits: this conversion costs ${cost}, balance is ${user.credits ?? 0}. Buy a pack or subscribe.`,
+            { credits_remaining: user.credits ?? 0, credit_cost: cost, upgrade: "/v1/billing/upgrade" });
         const pair = `${from}->${to}`;
         if (!SUPPORTED.includes(pair))
           return err(422, "unsupported_conversion",
@@ -271,9 +315,13 @@ export default {
           owner: user.hash, status: "done", from, to, filename: outName,
           result, created: new Date().toISOString(),
         }), { expirationTtl: 3600 }); // auto-delete 1h
-        await env.KV.put(`usage:${user.hash}:${monthKey()}`, String(used + 1), { expirationTtl: 60 * 60 * 24 * 40 });
-        return json({ job_id: id, status: "done", from, to,
-          download_url: `/v1/jobs/${id}/download`, usage: { used: used + 1, limit: plan.monthly } }, 201);
+        user.credits = (user.credits ?? 0) - cost;
+        await saveUser(env, user);
+        await env.KV.put(`credits_used:${user.hash}`,
+          String((await creditsUsedOf(env, user.hash)) + cost));
+        return json({ job_id: id, status: "done", from, to, credit_cost: cost,
+          credits_remaining: user.credits,
+          download_url: `/v1/jobs/${id}/download` }, 201);
       }
 
       const jobMatch = path.match(/^\/v1\/jobs\/([\w-]+)(\/download)?$/);

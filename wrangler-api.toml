@@ -1,0 +1,11 @@
+name = "formatwala-api"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "KV"
+id = "66a9f10b160c4af3ae4b52162dacae50"
+
+[vars]
+ENVIRONMENT = "production"
