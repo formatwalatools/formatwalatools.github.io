@@ -1,5 +1,6 @@
 // FormatWala API — Cloudflare Worker (no dependencies)
-// Accounts (PBKDF2 password hash + salt), sessions (hashed, 30d), secure
+// Accounts (PBKDF2 password hash + salt, or Google Sign-In ID-token),
+// sessions (hashed, 30d), secure
 // API keys (SHA-256 hash only), credit balance, usage history, rate limits.
 // Honest scope: text/data conversions server-side. Image/audio/video need
 // WASM or an external engine — returned as 422, never faked.
@@ -298,6 +299,8 @@ function publicProfile(account, user, history) {
   return { name: account.name, email: account.email, plan: user?.plan || "free",
     credits: user?.credits ?? 0, credits_remaining: user?.credits ?? 0,
     api_key_masked: maskedKey(user), member_since: account.created,
+    auth_provider: account.authProvider || (account.googleSub ? "google" : "password"),
+    has_password: !!account.pass, google_linked: !!account.googleSub,
     usage_history: history || [],
     offers: { subscriptions: SUBSCRIPTIONS, yearly_discount_percent: 20, packs: PACKS, enterprise: "custom" },
     credit_costs: CREDIT_COSTS };
@@ -318,6 +321,35 @@ async function issueApiKey(env, { email, name, plan, credits, created }) {
   return { key, hash };
 }
 
+
+// ---- Google Sign-In ----
+// The browser sends the Google ID token (credential); we verify it with
+// Google's tokeninfo endpoint and check audience/issuer/expiry/email.
+// No Google password ever reaches us. Config: env.GOOGLE_CLIENT_ID.
+export const GOOGLE_ISSUERS = ["accounts.google.com", "https://accounts.google.com"];
+export async function verifyGoogleCredential(credential, env) {
+  const clientId = String(env?.GOOGLE_CLIENT_ID || "").trim();
+  if (!clientId || clientId === "YOUR_GOOGLE_CLIENT_ID") return { error: "not_configured" };
+  if (!credential || typeof credential !== "string" || credential.length > 8192)
+    return { error: "invalid" };
+  let info;
+  try {
+    const res = await fetch("https://oauth2.googleapis.com/tokeninfo?id_token=" +
+      encodeURIComponent(credential));
+    if (!res.ok) return { error: "invalid" };
+    info = await res.json();
+  } catch { return { error: "invalid" }; }
+  const email = String(info.email || "").trim().toLowerCase();
+  const verified = info.email_verified === true || info.email_verified === "true";
+  if (info.aud !== clientId || !GOOGLE_ISSUERS.includes(info.iss) ||
+      !info.sub || !validEmail(email) || !verified ||
+      !(Number(info.exp) * 1000 > Date.now()))
+    return { error: "invalid" };
+  return { sub: String(info.sub), email,
+           name: String(info.name || "").trim().slice(0, 80),
+           picture: String(info.picture || "").slice(0, 500) };
+}
+
 export default {
   async fetch(req, env) { return applyCors(req, await handle(req, env)); },
 };
@@ -333,6 +365,8 @@ async function handle(req, env) {
             enterprise: "custom" },
           plans: PLANS, supported_conversions: SUPPORTED,
           auth: { signup: "POST /v1/auth/signup", login: "POST /v1/auth/login",
+            google: "POST /v1/auth/google",
+            google_configured: !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_ID !== "YOUR_GOOGLE_CLIENT_ID"),
             me: "GET /v1/me", deduct: "POST /v1/credits/deduct" },
           note: "Image, audio and video conversions are not available through the API yet and return 422. Website conversions deduct credits via /v1/credits/deduct." });
       }
@@ -369,6 +403,59 @@ async function handle(req, env) {
           ...publicProfile(account, user, []) }, 201);
       }
 
+
+      // POST /v1/auth/google {credential} -> find-or-create account + session.
+      // New Google users get 100 free credits + an API key (shown once);
+      // existing accounts keep their balance, plan and key.
+      if (path === "/v1/auth/google" && req.method === "POST") {
+        if (!(await authRateOk(env, req, "google")))
+          return err(429, "rate_limited", "Too many attempts. Please try again in an hour.");
+        const b = await req.json().catch(() => ({}));
+        const g = await verifyGoogleCredential(b.credential, env);
+        if (g.error === "not_configured")
+          return err(501, "google_not_configured",
+            "Google Sign-In is not set up yet. Please sign up with your email and password instead.");
+        if (g.error)
+          return err(401, "invalid_google_token",
+            "Google sign-in could not be verified. Please try again, or log in with your email and password.");
+        const { email } = g;
+        let account = await getAccount(env, email);
+        let apiKey = null, isNew = false;
+        if (account) {
+          if (account.googleSub && account.googleSub !== g.sub)
+            return err(409, "google_account_mismatch",
+              "This email is linked to a different Google account. Please log in with your email and password.");
+          let changed = false;
+          if (!account.googleSub) { account.googleSub = g.sub; changed = true; }
+          if (!account.name && g.name) { account.name = g.name; changed = true; }
+          if (changed) await env.KV.put(`account:${email}`, JSON.stringify(account));
+        } else {
+          // Claim a legacy email-only key if present: keep credits/plan.
+          const legacyHash = await env.KV.get(`email:${email}`);
+          const legacy = legacyHash && await getUserByKeyHash(env, legacyHash);
+          const created = new Date().toISOString();
+          const name = g.name || email.split("@")[0];
+          const issued = await issueApiKey(env, { email, name,
+            plan: legacy?.plan || "free",
+            credits: legacy ? (legacy.credits ?? 0) : FREE_TRIAL_CREDITS,
+            created: legacy?.created || created });
+          apiKey = issued.key;
+          if (legacyHash && legacyHash !== issued.hash) await env.KV.delete(`key:${legacyHash}`);
+          account = { name, email, pass: null, googleSub: g.sub,
+                      authProvider: "google", keyHash: issued.hash, created };
+          await env.KV.put(`account:${email}`, JSON.stringify(account));
+          isNew = !legacy;
+        }
+        const session = await createSession(env, email);
+        const user = await getUserByKeyHash(env, account.keyHash);
+        return json({ session_token: session.token, session_expires: session.expires,
+          is_new_user: isNew,
+          ...(apiKey ? { api_key: apiKey,
+            warning: "Please save this API key now. Only its hash is stored, so it cannot be shown again. You can rotate it at any time from your dashboard." } : {}),
+          ...publicProfile(account, user, await usageHistory(env, email)) },
+          isNew ? 201 : 200);
+      }
+
       // POST /v1/auth/login {email,password} -> session token (30 days)
       if (path === "/v1/auth/login" && req.method === "POST") {
         if (!(await authRateOk(env, req, "login")))
@@ -377,7 +464,7 @@ async function handle(req, env) {
         const email = String(b.email || "").trim().toLowerCase();
         const account = validEmail(email) && await getAccount(env, email);
         // Same error for unknown email / wrong password (no account enumeration).
-        const ok = account && timingSafeEqual(
+        const ok = account?.pass && timingSafeEqual(
           (await hashPassword(String(b.password || ""), account.pass.salt)).hash, account.pass.hash);
         if (!ok) return err(401, "invalid_credentials", "Incorrect email or password.");
         const session = await createSession(env, email);
@@ -387,13 +474,32 @@ async function handle(req, env) {
       }
 
       // Session-authenticated account routes
-      if (path === "/v1/auth/logout" || path === "/v1/me" ||
+      if (path === "/v1/auth/logout" || path === "/v1/auth/set-password" || path === "/v1/me" ||
           path === "/v1/me/api-key/rotate" || path === "/v1/me/keys") {
         const sess = await authSession(req, env);
         if (!sess) return err(401, "unauthorized", "Your session is missing or has expired. Please log in again.");
         if (path === "/v1/auth/logout" && req.method === "POST") {
           await env.KV.delete(`session:${sess.sessionHash}`);
           return json({ ok: true, message: "You have been logged out." });
+        }
+        // Set/change password while logged in (e.g. Google users adding
+        // password login). Same email-keyed account: credits/key/history
+        // are untouched, so Google and password login share one balance.
+        if (path === "/v1/auth/set-password" && req.method === "POST") {
+          const b = await req.json().catch(() => ({}));
+          const password = String(b.password || "");
+          if (password.length < 8)
+            return err(400, "weak_password", "Your password must be at least 8 characters.");
+          if (sess.account.pass) {
+            const curOk = timingSafeEqual(
+              (await hashPassword(String(b.current_password || ""), sess.account.pass.salt)).hash,
+              sess.account.pass.hash);
+            if (!curOk) return err(401, "invalid_credentials", "Your current password is incorrect.");
+          }
+          sess.account.pass = await hashPassword(password);
+          await env.KV.put(`account:${sess.email}`, JSON.stringify(sess.account));
+          return json({ ok: true, has_password: true,
+            message: "Password saved. You can now log in with Google or with your email and password — your credits stay in the same account." });
         }
         if (path === "/v1/me" && req.method === "GET")
           return json(publicProfile(sess.account, sess.user, await usageHistory(env, sess.email)));
