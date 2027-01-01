@@ -1,5 +1,6 @@
-// FormatWala API MVP — Cloudflare Worker (no dependencies)
-// Secure keys (SHA-256 hash only), credit balance, rate limits.
+// FormatWala API — Cloudflare Worker (no dependencies)
+// Accounts (PBKDF2 password hash + salt), sessions (hashed, 30d), secure
+// API keys (SHA-256 hash only), credit balance, usage history, rate limits.
 // Honest scope: text/data conversions server-side. Image/audio/video need
 // WASM or an external engine — returned as 422, never faked.
 
@@ -49,6 +50,48 @@ function randomKey() {
   const a = new Uint8Array(24); crypto.getRandomValues(a);
   return "fw_live_" + [...a].map(b => b.toString(16).padStart(2, "0")).join("");
 }
+
+function randomToken(prefix, bytes = 24) {
+  const a = new Uint8Array(bytes); crypto.getRandomValues(a);
+  return prefix + [...a].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+const hexOf = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+const bytesOfHex = h => Uint8Array.from(h.match(/../g) || [], x => parseInt(x, 16));
+// PBKDF2-HMAC-SHA256, 100k iterations, 16-byte random salt. Never store plain.
+export const PBKDF2_ITERATIONS = 100000;
+async function hashPassword(password, saltHex) {
+  const salt = saltHex ? bytesOfHex(saltHex) : crypto.getRandomValues(new Uint8Array(16));
+  const km = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS }, km, 256);
+  return { salt: hexOf(salt), hash: hexOf(bits), iterations: PBKDF2_ITERATIONS };
+}
+function timingSafeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+export const SESSION_TTL_SECONDS = 30 * 24 * 3600;
+export const ALLOWED_ORIGINS = [
+  "https://formatwalatools.github.io",
+  "https://formatwala.pages.dev",
+  "http://localhost:8000", "http://localhost:3000", "http://127.0.0.1:8000",
+];
+function applyCors(req, res) {
+  const origin = req.headers.get("origin") || "";
+  const headers = new Headers(res.headers);
+  if (ALLOWED_ORIGINS.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    headers.set("access-control-allow-origin", origin);
+    headers.set("vary", "Origin");
+  } else if (origin) {
+    headers.delete("access-control-allow-origin");
+  } // no Origin (curl/server) -> keep * for API-key clients
+  headers.set("access-control-allow-headers", "authorization, content-type");
+  headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+  headers.set("access-control-max-age", "86400");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+const validEmail = e => typeof e === "string" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) && e.length <= 254;
 
 function json(body, status = 200, extra = {}) {
   return new Response(JSON.stringify(body), {
@@ -211,14 +254,77 @@ async function creditsUsedOf(env, hash) {
 }
 async function saveUser(env, user) {
   await env.KV.put(`key:${user.hash}`, JSON.stringify({
-    email: user.email, plan: user.plan, credits: user.credits, created: user.created }));
+    email: user.email, name: user.name || "", plan: user.plan, credits: user.credits,
+    keyLast4: user.keyLast4 || "", created: user.created }));
+}
+
+// ---- accounts, sessions, usage history ----
+// KV layout: account:<email> {name,email,pass:{salt,hash,iterations},keyHash,created}
+//            session:<sha256(token)> {email,expires} (TTL 30d)
+//            key:<sha256(apiKey)> {email,name,plan,credits,keyLast4,created}
+//            email:<email> -> keyHash (legacy)   usage:<email> -> recent[] (max 50)
+async function getAccount(env, email) { return env.KV.get(`account:${email}`, "json"); }
+async function getUserByKeyHash(env, hash) {
+  const rec = hash && await env.KV.get(`key:${hash}`, "json");
+  return rec ? { hash, ...rec, plan: PLANS[rec.plan] ? rec.plan : "free" } : null;
+}
+async function createSession(env, email) {
+  const token = randomToken("fw_sess_");
+  const expires = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
+  await env.KV.put(`session:${await sha256Hex(token)}`,
+    JSON.stringify({ email, expires }), { expirationTtl: SESSION_TTL_SECONDS });
+  return { token, expires };
+}
+async function authSession(req, env) {
+  const m = (req.headers.get("authorization") || "").match(/^Bearer\s+(fw_sess_[0-9a-f]+)$/);
+  if (!m) return null;
+  const hash = await sha256Hex(m[1]);
+  const rec = await env.KV.get(`session:${hash}`, "json");
+  if (!rec || new Date(rec.expires).getTime() < Date.now()) return null;
+  const account = await getAccount(env, rec.email);
+  if (!account) return null;
+  const user = await getUserByKeyHash(env, account.keyHash);
+  return { sessionHash: hash, account, user, email: rec.email };
+}
+async function logUsage(env, email, entry) {
+  const k = `usage:${email}`;
+  const list = (await env.KV.get(k, "json")) || [];
+  list.unshift({ ...entry, at: new Date().toISOString() });
+  await env.KV.put(k, JSON.stringify(list.slice(0, 50)));
+}
+async function usageHistory(env, email) { return (await env.KV.get(`usage:${email}`, "json")) || []; }
+const maskedKey = user => "fw_live_••••" + (user?.keyLast4 || "????");
+function publicProfile(account, user, history) {
+  return { name: account.name, email: account.email, plan: user?.plan || "free",
+    credits: user?.credits ?? 0, credits_remaining: user?.credits ?? 0,
+    api_key_masked: maskedKey(user), member_since: account.created,
+    usage_history: history || [],
+    offers: { subscriptions: SUBSCRIPTIONS, yearly_discount_percent: 20, packs: PACKS, enterprise: "custom" },
+    credit_costs: CREDIT_COSTS };
+}
+async function authRateOk(env, req, bucket) {
+  const ip = req.headers.get("cf-connecting-ip") || "local";
+  const k = `authrate:${bucket}:${ip}:${new Date().toISOString().slice(0, 13)}`;
+  const n = parseInt((await env.KV.get(k)) || "0", 10);
+  if (n >= 30) return false;
+  await env.KV.put(k, String(n + 1), { expirationTtl: 3700 });
+  return true;
+}
+async function issueApiKey(env, { email, name, plan, credits, created }) {
+  const key = randomKey(), hash = await sha256Hex(key);
+  await env.KV.put(`key:${hash}`, JSON.stringify(
+    { email, name: name || "", plan, credits, keyLast4: key.slice(-4), created }));
+  await env.KV.put(`email:${email}`, hash);
+  return { key, hash };
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env) { return applyCors(req, await handle(req, env)); },
+};
+async function handle(req, env) {
     const url = new URL(req.url);
     const path = url.pathname.replace(/\/$/, "") || "/";
-    if (req.method === "OPTIONS") return json({}, 204);
+    if (req.method === "OPTIONS") return new Response(null, { status: 204 });
     try {
       if (path === "/" || path === "/v1") {
         return json({ name: "FormatWala API", version: "v1", status: "mvp",
@@ -226,7 +332,113 @@ export default {
             subscriptions: SUBSCRIPTIONS, yearly_discount_percent: 20, packs: PACKS,
             enterprise: "custom" },
           plans: PLANS, supported_conversions: SUPPORTED,
-          note: "Image/audio/video conversions need WASM/external engine — not in MVP, returns 422." });
+          auth: { signup: "POST /v1/auth/signup", login: "POST /v1/auth/login",
+            me: "GET /v1/me", deduct: "POST /v1/credits/deduct" },
+          note: "Image/audio/video API conversions need WASM/external engine — returns 422. Website conversions deduct credits via /v1/credits/deduct." });
+      }
+
+
+      // POST /v1/auth/signup {name,email,password} -> account + 100 credits + API key + session
+      if (path === "/v1/auth/signup" && req.method === "POST") {
+        if (!(await authRateOk(env, req, "signup")))
+          return err(429, "rate_limited", "Too many attempts. Try again in an hour.");
+        const b = await req.json().catch(() => ({}));
+        const name = String(b.name || "").trim().slice(0, 80);
+        const email = String(b.email || "").trim().toLowerCase();
+        const password = String(b.password || "");
+        if (!name) return err(400, "invalid_name", "Name required");
+        if (!validEmail(email)) return err(400, "invalid_email", "Valid email required");
+        if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters");
+        if (await getAccount(env, email))
+          return err(409, "email_exists", "Account already exists for this email. Please log in.");
+        // Claim a legacy email-only key if present: keep its credits/plan, issue fresh key.
+        const legacyHash = await env.KV.get(`email:${email}`);
+        const legacy = legacyHash && await getUserByKeyHash(env, legacyHash);
+        const created = new Date().toISOString();
+        const { key, hash } = await issueApiKey(env, { email, name,
+          plan: legacy?.plan || "free",
+          credits: legacy ? (legacy.credits ?? 0) : FREE_TRIAL_CREDITS,
+          created: legacy?.created || created });
+        if (legacyHash && legacyHash !== hash) await env.KV.delete(`key:${legacyHash}`);
+        const account = { name, email, pass: await hashPassword(password), keyHash: hash, created };
+        await env.KV.put(`account:${email}`, JSON.stringify(account));
+        const session = await createSession(env, email);
+        const user = await getUserByKeyHash(env, hash);
+        return json({ session_token: session.token, session_expires: session.expires,
+          api_key: key, warning: "Save this API key now — only its hash is stored, it cannot be shown again. Rotate anytime from your dashboard.",
+          ...publicProfile(account, user, []) }, 201);
+      }
+
+      // POST /v1/auth/login {email,password} -> session token (30 days)
+      if (path === "/v1/auth/login" && req.method === "POST") {
+        if (!(await authRateOk(env, req, "login")))
+          return err(429, "rate_limited", "Too many attempts. Try again in an hour.");
+        const b = await req.json().catch(() => ({}));
+        const email = String(b.email || "").trim().toLowerCase();
+        const account = validEmail(email) && await getAccount(env, email);
+        // Same error for unknown email / wrong password (no account enumeration).
+        const ok = account && timingSafeEqual(
+          (await hashPassword(String(b.password || ""), account.pass.salt)).hash, account.pass.hash);
+        if (!ok) return err(401, "invalid_credentials", "Email or password is incorrect");
+        const session = await createSession(env, email);
+        const user = await getUserByKeyHash(env, account.keyHash);
+        return json({ session_token: session.token, session_expires: session.expires,
+          ...publicProfile(account, user, await usageHistory(env, email)) });
+      }
+
+      // Session-authenticated account routes
+      if (path === "/v1/auth/logout" || path === "/v1/me" ||
+          path === "/v1/me/api-key/rotate" || path === "/v1/me/keys") {
+        const sess = await authSession(req, env);
+        if (!sess) return err(401, "unauthorized", "Missing or expired session. Please log in.");
+        if (path === "/v1/auth/logout" && req.method === "POST") {
+          await env.KV.delete(`session:${sess.sessionHash}`);
+          return json({ ok: true, message: "Logged out" });
+        }
+        if (path === "/v1/me" && req.method === "GET")
+          return json(publicProfile(sess.account, sess.user, await usageHistory(env, sess.email)));
+        if (path === "/v1/me/keys" && req.method === "GET")
+          return json({ keys: [{ api_key_masked: maskedKey(sess.user), plan: sess.user?.plan || "free",
+            credits: sess.user?.credits ?? 0, created: sess.user?.created || sess.account.created }] });
+        if (path === "/v1/me/api-key/rotate" && req.method === "POST") {
+          const old = sess.user;
+          const { key, hash } = await issueApiKey(env, { email: sess.email, name: sess.account.name,
+            plan: old?.plan || "free", credits: old?.credits ?? 0, created: old?.created || sess.account.created });
+          if (old && old.hash !== hash) await env.KV.delete(`key:${old.hash}`);
+          sess.account.keyHash = hash;
+          await env.KV.put(`account:${sess.email}`, JSON.stringify(sess.account));
+          return json({ api_key: key, api_key_masked: "fw_live_••••" + key.slice(-4),
+            credits: old?.credits ?? 0,
+            warning: "Old key revoked. Save the new key now — it cannot be shown again." });
+        }
+        return err(404, "not_found", "Unknown endpoint");
+      }
+
+      // POST /v1/credits/deduct {tool,category,count} — session OR API key.
+      // Website conversions run in the browser; this charges the credit cost.
+      if (path === "/v1/credits/deduct" && req.method === "POST") {
+        const sess = await authSession(req, env);
+        const user = sess?.user || await auth(req, env);
+        if (!user) return err(401, "unauthorized", "Log in or send a valid Bearer API key");
+        if (!(await checkRate(env, user.hash, user.plan)))
+          return err(429, "rate_limited", "Too many requests. Wait a minute.", { retry_after_seconds: 60 });
+        const b = await req.json().catch(() => ({}));
+        const category = String(b.category || "text").toLowerCase();
+        if (!(category in CREDIT_COSTS))
+          return err(400, "invalid_category", "category must be text, document, image, audio or video");
+        const count = Math.min(50, Math.max(1, parseInt(b.count, 10) || 1));
+        const cost = CREDIT_COSTS[category] * count;
+        const tool = String(b.tool || "website-conversion").slice(0, 80);
+        if ((user.credits ?? 0) < cost)
+          return err(402, "credits_exhausted",
+            `Not enough credits: this needs ${cost}, balance is ${user.credits ?? 0}. Buy a pack or subscribe.`,
+            { credits_remaining: user.credits ?? 0, credit_cost: cost, upgrade: "/api/" });
+        user.credits = (user.credits ?? 0) - cost;
+        await saveUser(env, user);
+        await env.KV.put(`credits_used:${user.hash}`,
+          String((await creditsUsedOf(env, user.hash)) + cost));
+        await logUsage(env, user.email, { tool, category, cost, balance_after: user.credits, via: sess ? "website" : "api" });
+        return json({ ok: true, tool, category, count, credit_cost: cost, credits_remaining: user.credits });
       }
 
       // POST /v1/keys  {email} -> free key (shown once)
@@ -236,16 +448,17 @@ export default {
           return err(400, "invalid_email", "Valid email required");
         const e = email.toLowerCase();
         if (await env.KV.get(`email:${e}`))
-          return err(409, "email_exists", "Key already exists for this email. Use rotate if lost.");
+          return err(409, "email_exists", "Key already exists for this email. Sign up / log in to manage it, or rotate if lost.");
         const key = randomKey(), hash = await sha256Hex(key);
-        await env.KV.put(`key:${hash}`, JSON.stringify({ email: e, plan: "free", credits: FREE_TRIAL_CREDITS, created: new Date().toISOString() }));
+        await env.KV.put(`key:${hash}`, JSON.stringify({ email: e, name: "", plan: "free", credits: FREE_TRIAL_CREDITS, keyLast4: key.slice(-4), created: new Date().toISOString() }));
         await env.KV.put(`email:${e}`, hash);
         return json({ api_key: key, plan: "free", credits: FREE_TRIAL_CREDITS,
           warning: "Save this key now — only its hash is stored, it cannot be shown again." }, 201);
       }
 
-      const user = await auth(req, env);
-      if (!user) return err(401, "unauthorized", "Missing or invalid Bearer API key");
+      const sessUser = (await authSession(req, env))?.user;
+      const user = sessUser || await auth(req, env);
+      if (!user) return err(401, "unauthorized", "Missing or invalid Bearer API key / session");
       if (!(await checkRate(env, user.hash, user.plan)))
         return err(429, "rate_limited", `Rate limit ${PLANS[user.plan].ratePerMin}/min for ${user.plan} plan`, { retry_after_seconds: 60 });
 
@@ -257,8 +470,10 @@ export default {
 
       if (path === "/v1/keys/rotate" && req.method === "POST") {
         const key = randomKey(), hash = await sha256Hex(key);
-        await env.KV.put(`key:${hash}`, JSON.stringify({ email: user.email, plan: user.plan, credits: user.credits ?? 0, created: user.created }));
+        await env.KV.put(`key:${hash}`, JSON.stringify({ email: user.email, name: user.name || "", plan: user.plan, credits: user.credits ?? 0, keyLast4: key.slice(-4), created: user.created }));
         await env.KV.put(`email:${user.email}`, hash);
+        const acct = await getAccount(env, user.email);
+        if (acct) { acct.keyHash = hash; await env.KV.put(`account:${user.email}`, JSON.stringify(acct)); }
         await env.KV.delete(`key:${user.hash}`);
         return json({ api_key: key, plan: user.plan, warning: "Old key revoked. Save the new key now." });
       }
@@ -319,6 +534,7 @@ export default {
         await saveUser(env, user);
         await env.KV.put(`credits_used:${user.hash}`,
           String((await creditsUsedOf(env, user.hash)) + cost));
+        await logUsage(env, user.email, { tool: pair, category: cost >= 5 ? "video" : cost === 3 ? "audio" : cost === 2 ? "image" : "text", cost, balance_after: user.credits, via: "api" });
         return json({ job_id: id, status: "done", from, to, credit_cost: cost,
           credits_remaining: user.credits,
           download_url: `/v1/jobs/${id}/download` }, 201);
@@ -343,5 +559,4 @@ export default {
     } catch (e) {
       return err(500, "internal_error", "Something went wrong");
     }
-  },
-};
+}
