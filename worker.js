@@ -334,21 +334,21 @@ async function handle(req, env) {
           plans: PLANS, supported_conversions: SUPPORTED,
           auth: { signup: "POST /v1/auth/signup", login: "POST /v1/auth/login",
             me: "GET /v1/me", deduct: "POST /v1/credits/deduct" },
-          note: "Image/audio/video API conversions need WASM/external engine — returns 422. Website conversions deduct credits via /v1/credits/deduct." });
+          note: "Image, audio and video conversions are not available through the API yet and return 422. Website conversions deduct credits via /v1/credits/deduct." });
       }
 
 
       // POST /v1/auth/signup {name,email,password} -> account + 100 credits + API key + session
       if (path === "/v1/auth/signup" && req.method === "POST") {
         if (!(await authRateOk(env, req, "signup")))
-          return err(429, "rate_limited", "Too many attempts. Try again in an hour.");
+          return err(429, "rate_limited", "Too many attempts. Please try again in an hour.");
         const b = await req.json().catch(() => ({}));
         const name = String(b.name || "").trim().slice(0, 80);
         const email = String(b.email || "").trim().toLowerCase();
         const password = String(b.password || "");
-        if (!name) return err(400, "invalid_name", "Name required");
-        if (!validEmail(email)) return err(400, "invalid_email", "Valid email required");
-        if (password.length < 8) return err(400, "weak_password", "Password must be at least 8 characters");
+        if (!name) return err(400, "invalid_name", "Please enter your name.");
+        if (!validEmail(email)) return err(400, "invalid_email", "Please enter a valid email address.");
+        if (password.length < 8) return err(400, "weak_password", "Your password must be at least 8 characters.");
         if (await getAccount(env, email))
           return err(409, "email_exists", "Account already exists for this email. Please log in.");
         // Claim a legacy email-only key if present: keep its credits/plan, issue fresh key.
@@ -365,21 +365,21 @@ async function handle(req, env) {
         const session = await createSession(env, email);
         const user = await getUserByKeyHash(env, hash);
         return json({ session_token: session.token, session_expires: session.expires,
-          api_key: key, warning: "Save this API key now — only its hash is stored, it cannot be shown again. Rotate anytime from your dashboard.",
+          api_key: key, warning: "Please save this API key now. Only its hash is stored, so it cannot be shown again. You can rotate it at any time from your dashboard.",
           ...publicProfile(account, user, []) }, 201);
       }
 
       // POST /v1/auth/login {email,password} -> session token (30 days)
       if (path === "/v1/auth/login" && req.method === "POST") {
         if (!(await authRateOk(env, req, "login")))
-          return err(429, "rate_limited", "Too many attempts. Try again in an hour.");
+          return err(429, "rate_limited", "Too many attempts. Please try again in an hour.");
         const b = await req.json().catch(() => ({}));
         const email = String(b.email || "").trim().toLowerCase();
         const account = validEmail(email) && await getAccount(env, email);
         // Same error for unknown email / wrong password (no account enumeration).
         const ok = account && timingSafeEqual(
           (await hashPassword(String(b.password || ""), account.pass.salt)).hash, account.pass.hash);
-        if (!ok) return err(401, "invalid_credentials", "Email or password is incorrect");
+        if (!ok) return err(401, "invalid_credentials", "Incorrect email or password.");
         const session = await createSession(env, email);
         const user = await getUserByKeyHash(env, account.keyHash);
         return json({ session_token: session.token, session_expires: session.expires,
@@ -390,10 +390,10 @@ async function handle(req, env) {
       if (path === "/v1/auth/logout" || path === "/v1/me" ||
           path === "/v1/me/api-key/rotate" || path === "/v1/me/keys") {
         const sess = await authSession(req, env);
-        if (!sess) return err(401, "unauthorized", "Missing or expired session. Please log in.");
+        if (!sess) return err(401, "unauthorized", "Your session is missing or has expired. Please log in again.");
         if (path === "/v1/auth/logout" && req.method === "POST") {
           await env.KV.delete(`session:${sess.sessionHash}`);
-          return json({ ok: true, message: "Logged out" });
+          return json({ ok: true, message: "You have been logged out." });
         }
         if (path === "/v1/me" && req.method === "GET")
           return json(publicProfile(sess.account, sess.user, await usageHistory(env, sess.email)));
@@ -409,9 +409,9 @@ async function handle(req, env) {
           await env.KV.put(`account:${sess.email}`, JSON.stringify(sess.account));
           return json({ api_key: key, api_key_masked: "fw_live_••••" + key.slice(-4),
             credits: old?.credits ?? 0,
-            warning: "Old key revoked. Save the new key now — it cannot be shown again." });
+            warning: "Your old key has been revoked. Please save the new key now; it cannot be shown again." });
         }
-        return err(404, "not_found", "Unknown endpoint");
+        return err(404, "not_found", "Endpoint not found.");
       }
 
       // POST /v1/credits/deduct {tool,category,count} — session OR API key.
@@ -419,19 +419,19 @@ async function handle(req, env) {
       if (path === "/v1/credits/deduct" && req.method === "POST") {
         const sess = await authSession(req, env);
         const user = sess?.user || await auth(req, env);
-        if (!user) return err(401, "unauthorized", "Log in or send a valid Bearer API key");
+        if (!user) return err(401, "unauthorized", "Please log in or provide a valid Bearer API key.");
         if (!(await checkRate(env, user.hash, user.plan)))
-          return err(429, "rate_limited", "Too many requests. Wait a minute.", { retry_after_seconds: 60 });
+          return err(429, "rate_limited", "Too many requests. Please wait a minute and try again.", { retry_after_seconds: 60 });
         const b = await req.json().catch(() => ({}));
         const category = String(b.category || "text").toLowerCase();
         if (!(category in CREDIT_COSTS))
-          return err(400, "invalid_category", "category must be text, document, image, audio or video");
+          return err(400, "invalid_category", "Category must be one of: text, document, image, audio, video.");
         const count = Math.min(50, Math.max(1, parseInt(b.count, 10) || 1));
         const cost = CREDIT_COSTS[category] * count;
         const tool = String(b.tool || "website-conversion").slice(0, 80);
         if ((user.credits ?? 0) < cost)
           return err(402, "credits_exhausted",
-            `Not enough credits: this needs ${cost}, balance is ${user.credits ?? 0}. Buy a pack or subscribe.`,
+            `Not enough credits: this requires ${cost} credits, but your balance is ${user.credits ?? 0}. Please buy a credit pack or subscribe.`,
             { credits_remaining: user.credits ?? 0, credit_cost: cost, upgrade: "/api/" });
         user.credits = (user.credits ?? 0) - cost;
         await saveUser(env, user);
@@ -445,22 +445,22 @@ async function handle(req, env) {
       if (path === "/v1/keys" && req.method === "POST") {
         const { email } = await req.json().catch(() => ({}));
         if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
-          return err(400, "invalid_email", "Valid email required");
+          return err(400, "invalid_email", "Please enter a valid email address.");
         const e = email.toLowerCase();
         if (await env.KV.get(`email:${e}`))
-          return err(409, "email_exists", "Key already exists for this email. Sign up / log in to manage it, or rotate if lost.");
+          return err(409, "email_exists", "An API key already exists for this email. Please log in to manage it, or rotate it if you have lost it.");
         const key = randomKey(), hash = await sha256Hex(key);
         await env.KV.put(`key:${hash}`, JSON.stringify({ email: e, name: "", plan: "free", credits: FREE_TRIAL_CREDITS, keyLast4: key.slice(-4), created: new Date().toISOString() }));
         await env.KV.put(`email:${e}`, hash);
         return json({ api_key: key, plan: "free", credits: FREE_TRIAL_CREDITS,
-          warning: "Save this key now — only its hash is stored, it cannot be shown again." }, 201);
+          warning: "Please save this key now. Only its hash is stored, so it cannot be shown again." }, 201);
       }
 
       const sessUser = (await authSession(req, env))?.user;
       const user = sessUser || await auth(req, env);
-      if (!user) return err(401, "unauthorized", "Missing or invalid Bearer API key / session");
+      if (!user) return err(401, "unauthorized", "Missing or invalid API key or session. Please log in or provide a valid Bearer API key.");
       if (!(await checkRate(env, user.hash, user.plan)))
-        return err(429, "rate_limited", `Rate limit ${PLANS[user.plan].ratePerMin}/min for ${user.plan} plan`, { retry_after_seconds: 60 });
+        return err(429, "rate_limited", `Rate limit exceeded: ${PLANS[user.plan].ratePerMin} requests per minute on the ${user.plan} plan. Please slow down and try again.`, { retry_after_seconds: 60 });
 
       if (path === "/v1/usage" && req.method === "GET") {
         return json({ plan: user.plan, credits_remaining: user.credits ?? 0,
@@ -475,7 +475,7 @@ async function handle(req, env) {
         const acct = await getAccount(env, user.email);
         if (acct) { acct.keyHash = hash; await env.KV.put(`account:${user.email}`, JSON.stringify(acct)); }
         await env.KV.delete(`key:${user.hash}`);
-        return json({ api_key: key, plan: user.plan, warning: "Old key revoked. Save the new key now." });
+        return json({ api_key: key, plan: user.plan, warning: "Your old key has been revoked. Please save the new key now." });
       }
 
       if (path === "/v1/billing/upgrade" && req.method === "POST") {
@@ -498,27 +498,27 @@ async function handle(req, env) {
         // Razorpay-ready placeholder: create order/subscription + webhook credit
         // top-up here once Razorpay account + KYC + webhook secret exist.
         return json({ status: "not_live", ...offer,
-          message: "Payments not live yet. Razorpay integration pending merchant KYC. No charge made, no credits added." }, 501);
+          message: "Payments are not available yet. No charge has been made and no credits have been added." }, 501);
       }
 
       if (path === "/v1/convert" && req.method === "POST") {
         const form = await req.formData().catch(() => null);
         const file = form?.get("file"), to = String(form?.get("to") || "").toLowerCase();
         if (!file || typeof file === "string" || !to)
-          return err(400, "invalid_request", "Multipart fields required: file, to");
+          return err(400, "invalid_request", "Please provide the multipart form fields: file and to.");
         const plan = PLANS[user.plan];
         if (file.size > plan.maxFileMB * 1024 * 1024)
-          return err(413, "file_too_large", `${user.plan} plan max ${plan.maxFileMB}MB`, { upgrade: "/v1/billing/upgrade" });
+          return err(413, "file_too_large", `File is too large: the ${user.plan} plan allows files up to ${plan.maxFileMB} MB.`, { upgrade: "/v1/billing/upgrade" });
         const from = (file.name.split(".").pop() || "").toLowerCase();
         const cost = creditCost(from, to);
         if ((user.credits ?? 0) < cost)
           return err(402, "credits_exhausted",
-            `Not enough credits: this conversion costs ${cost}, balance is ${user.credits ?? 0}. Buy a pack or subscribe.`,
+            `Not enough credits: this conversion costs ${cost} credits, but your balance is ${user.credits ?? 0}. Please buy a credit pack or subscribe.`,
             { credits_remaining: user.credits ?? 0, credit_cost: cost, upgrade: "/v1/billing/upgrade" });
         const pair = `${from}->${to}`;
         if (!SUPPORTED.includes(pair))
           return err(422, "unsupported_conversion",
-            `${pair} not supported in API MVP yet (image/audio/video need WASM/external engine)`,
+            `Conversion ${pair} is not supported by the API yet. Supported conversions are listed in the response.`,
             { supported: SUPPORTED });
         let result;
         try { result = convertText(from, to, await file.text()); }
@@ -543,7 +543,7 @@ async function handle(req, env) {
       const jobMatch = path.match(/^\/v1\/jobs\/([\w-]+)(\/download)?$/);
       if (jobMatch && req.method === "GET") {
         const job = await env.KV.get(`job:${jobMatch[1]}`, "json");
-        if (!job || job.owner !== user.hash) return err(404, "job_not_found", "Job not found or expired (1h)");
+        if (!job || job.owner !== user.hash) return err(404, "job_not_found", "Job not found or expired. Download links are valid for 1 hour.");
         if (jobMatch[2]) {
           return new Response(job.result, { headers: {
             "content-type": "application/octet-stream",
@@ -555,8 +555,8 @@ async function handle(req, env) {
         return json({ job_id: jobMatch[1], status: job.status, from: job.from, to: job.to, filename: job.filename });
       }
 
-      return err(404, "not_found", "Unknown endpoint");
+      return err(404, "not_found", "Endpoint not found.");
     } catch (e) {
-      return err(500, "internal_error", "Something went wrong");
+      return err(500, "internal_error", "Something went wrong. Please try again.");
     }
 }
