@@ -1,38 +1,48 @@
 // FormatWala API — Cloudflare Worker (no dependencies)
 // Accounts (PBKDF2 password hash + salt, or Google Sign-In ID-token),
 // sessions (hashed, 30d), secure
-// API keys (SHA-256 hash only), credit balance, usage history, rate limits.
+// API keys (SHA-256 hash only), conversion-minutes balance, usage history, rate limits.
 // Honest scope: text/data conversions server-side. Image/audio/video need
 // WASM or an external engine — returned as 422, never faked.
 
 export const PLANS = {
-  free:         { label: "Free Trial",   maxFileMB: 5,   ratePerMin: 10 },
-  subscription: { label: "Subscription", maxFileMB: 100, ratePerMin: 300 },
-  payg:         { label: "Pay As You Go",maxFileMB: 100, ratePerMin: 300 },
-  enterprise:   { label: "Enterprise",   maxFileMB: 500, ratePerMin: 1000 },
+  free:         { label: "Free",     minutesPerDay: 20,   maxFileMB: 200,   ratePerMin: 10,  concurrent: 1 },
+  basic:        { label: "Basic",    minutesPerMonth: 1500, monthlyInr: 349, maxFileMB: 1024,  ratePerMin: 300, concurrent: 2 },
+  standard:     { label: "Standard", minutesPerMonth: 2000, monthlyInr: 549, maxFileMB: 2048,  ratePerMin: 300, concurrent: 4 },
+  pro:          { label: "Pro",      minutesPerMonth: 4000, monthlyInr: 899, maxFileMB: 5120,  ratePerMin: 600, concurrent: 8 },
+  scale:        { label: "Scale",    minutesPerMonth: "custom", maxFileMB: 20480, ratePerMin: 1000, concurrent: "custom" },
+  // legacy plan keys (existing accounts)
+  subscription: { label: "Basic",    minutesPerMonth: 1500, monthlyInr: 349, maxFileMB: 1024,  ratePerMin: 300, concurrent: 2 },
+  payg:         { label: "Top-up",   maxFileMB: 1024,  ratePerMin: 300, concurrent: 2 },
+  enterprise:   { label: "Scale",    minutesPerMonth: "custom", maxFileMB: 20480, ratePerMin: 1000, concurrent: "custom" },
 };
-export const FREE_TRIAL_CREDITS = 100;
-// 1 credit = 1 standard conversion. Heavy work costs more credits.
-export const CREDIT_COSTS = { text: 1, document: 1, image: 2, audio: 3, video: 5 };
+export const SIGNUP_BONUS_MINUTES = 100;
+export const FREE_TRIAL_CREDITS = SIGNUP_BONUS_MINUTES; // legacy export
+export const FREE_MINUTES_PER_DAY = 20;
+export const FREE_MAX_MINUTES_PER_FILE = 5;
+// Conversion minutes: most photo/document files 1 min, audio 2, video/large 3.
+export const MINUTE_COSTS = { text: 1, document: 1, image: 1, audio: 2, video: 3 };
+export const CREDIT_COSTS = MINUTE_COSTS; // legacy export
 export function creditCost(from, to) {
   const video = ["mp4","webm","mov","m4v","mkv","avi","gif"];
   const audio = ["mp3","wav","ogg","m4a","aac","flac"];
   const image = ["png","jpg","jpeg","webp","bmp","svg","ico","tiff","heic"];
-  if (video.includes(from) || video.includes(to)) return CREDIT_COSTS.video;
-  if (audio.includes(from) || audio.includes(to)) return CREDIT_COSTS.audio;
-  if (image.includes(from) || image.includes(to)) return CREDIT_COSTS.image;
-  return CREDIT_COSTS.text;
+  if (video.includes(from) || video.includes(to)) return MINUTE_COSTS.video;
+  if (audio.includes(from) || audio.includes(to)) return MINUTE_COSTS.audio;
+  if (image.includes(from) || image.includes(to)) return MINUTE_COSTS.image;
+  return MINUTE_COSTS.text;
 }
 export const SUBSCRIPTIONS = [
-  { credits: 500,  monthlyInr: 149 },
-  { credits: 1500, monthlyInr: 349 },
-  { credits: 5000, monthlyInr: 899 },
-]; // yearly = 20% off monthly price x 12
-export const PACKS = [
-  { id: "payg_250",  credits: 250,  priceInr: 99 },
-  { id: "payg_1000", credits: 1000, priceInr: 299 },
-  { id: "payg_3000", credits: 3000, priceInr: 699 },
-]; // pay-as-you-go credits roll over, never expire while account active
+  { plan: "basic",    minutes: 1500, monthlyInr: 349 },
+  { plan: "standard", minutes: 2000, monthlyInr: 549 },
+  { plan: "pro",      minutes: 4000, monthlyInr: 899 },
+]; // yearly billing = 2 months free (pay 10 months)
+export const TOPUPS = [
+  { id: "topup_500",  minutes: 500,  priceInr: 199, expiresDays: 30 },
+  { id: "topup_1500", minutes: 1500, priceInr: 499, expiresDays: 30 },
+  { id: "topup_4000", minutes: 4000, priceInr: 999, expiresDays: 30 },
+]; // one-time top-up minutes expire 30 days after purchase
+export const PACKS = TOPUPS; // legacy export
 
 export const SUPPORTED = [
   "csv->json", "json->csv", "json->xml", "xml->json",
@@ -297,13 +307,15 @@ async function usageHistory(env, email) { return (await env.KV.get(`usage:${emai
 const maskedKey = user => "fw_live_••••" + (user?.keyLast4 || "????");
 function publicProfile(account, user, history) {
   return { name: account.name, email: account.email, plan: user?.plan || "free",
+    minutes: user?.credits ?? 0, minutes_remaining: user?.credits ?? 0,
     credits: user?.credits ?? 0, credits_remaining: user?.credits ?? 0,
     api_key_masked: maskedKey(user), member_since: account.created,
     auth_provider: account.authProvider || (account.googleSub ? "google" : "password"),
     has_password: !!account.pass, google_linked: !!account.googleSub,
     usage_history: history || [],
-    offers: { subscriptions: SUBSCRIPTIONS, yearly_discount_percent: 20, packs: PACKS, enterprise: "custom" },
-    credit_costs: CREDIT_COSTS };
+    offers: { plans: SUBSCRIPTIONS, subscriptions: SUBSCRIPTIONS,
+      yearly: "2 months free", topups: TOPUPS, packs: TOPUPS, scale: "custom" },
+    minute_costs: MINUTE_COSTS, credit_costs: MINUTE_COSTS };
 }
 async function authRateOk(env, req, bucket) {
   const ip = req.headers.get("cf-connecting-ip") || "local";
@@ -360,15 +372,17 @@ async function handle(req, env) {
     try {
       if (path === "/" || path === "/v1") {
         return json({ name: "FormatWala API", version: "v1", status: "mvp",
-          pricing: { free_trial_credits: FREE_TRIAL_CREDITS, credit_costs: CREDIT_COSTS,
-            subscriptions: SUBSCRIPTIONS, yearly_discount_percent: 20, packs: PACKS,
-            enterprise: "custom" },
+          pricing: { system: "conversion_minutes", free_minutes_per_day: FREE_MINUTES_PER_DAY,
+            free_max_minutes_per_file: FREE_MAX_MINUTES_PER_FILE,
+            signup_bonus_minutes: SIGNUP_BONUS_MINUTES, minute_costs: MINUTE_COSTS,
+            plans: SUBSCRIPTIONS, yearly: "2 months free", topups: TOPUPS,
+            scale: "custom up to 1,000,000 minutes/month" },
           plans: PLANS, supported_conversions: SUPPORTED,
           auth: { signup: "POST /v1/auth/signup", login: "POST /v1/auth/login",
             google: "POST /v1/auth/google",
             google_configured: !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_ID !== "YOUR_GOOGLE_CLIENT_ID"),
-            me: "GET /v1/me", deduct: "POST /v1/credits/deduct" },
-          note: "Image, audio and video conversions are not available through the API yet and return 422. Website conversions deduct credits via /v1/credits/deduct." });
+            me: "GET /v1/me", deduct: "POST /v1/minutes/deduct", refund: "POST /v1/minutes/refund" },
+          note: "Image, audio and video conversions are not available through the API yet and return 422. Website conversions deduct conversion minutes via /v1/minutes/deduct. Only successful conversions are charged; failed conversions are refunded." });
       }
 
 
@@ -499,13 +513,13 @@ async function handle(req, env) {
           sess.account.pass = await hashPassword(password);
           await env.KV.put(`account:${sess.email}`, JSON.stringify(sess.account));
           return json({ ok: true, has_password: true,
-            message: "Password saved. You can now log in with Google or with your email and password — your credits stay in the same account." });
+            message: "Password saved. You can now log in with Google or with your email and password — your minutes stay in the same account." });
         }
         if (path === "/v1/me" && req.method === "GET")
           return json(publicProfile(sess.account, sess.user, await usageHistory(env, sess.email)));
         if (path === "/v1/me/keys" && req.method === "GET")
           return json({ keys: [{ api_key_masked: maskedKey(sess.user), plan: sess.user?.plan || "free",
-            credits: sess.user?.credits ?? 0, created: sess.user?.created || sess.account.created }] });
+            minutes: sess.user?.credits ?? 0, credits: sess.user?.credits ?? 0, created: sess.user?.created || sess.account.created }] });
         if (path === "/v1/me/api-key/rotate" && req.method === "POST") {
           const old = sess.user;
           const { key, hash } = await issueApiKey(env, { email: sess.email, name: sess.account.name,
@@ -514,7 +528,7 @@ async function handle(req, env) {
           sess.account.keyHash = hash;
           await env.KV.put(`account:${sess.email}`, JSON.stringify(sess.account));
           return json({ api_key: key, api_key_masked: "fw_live_••••" + key.slice(-4),
-            credits: old?.credits ?? 0,
+            minutes: old?.credits ?? 0, credits: old?.credits ?? 0,
             warning: "Your old key has been revoked. Please save the new key now; it cannot be shown again." });
         }
         return err(404, "not_found", "Endpoint not found.");
@@ -522,7 +536,7 @@ async function handle(req, env) {
 
       // POST /v1/credits/deduct {tool,category,count} — session OR API key.
       // Website conversions run in the browser; this charges the credit cost.
-      if (path === "/v1/credits/deduct" && req.method === "POST") {
+      if ((path === "/v1/minutes/deduct" || path === "/v1/credits/deduct") && req.method === "POST") {
         const sess = await authSession(req, env);
         const user = sess?.user || await auth(req, env);
         if (!user) return err(401, "unauthorized", "Please log in or provide a valid Bearer API key.");
@@ -530,40 +544,41 @@ async function handle(req, env) {
           return err(429, "rate_limited", "Too many requests. Please wait a minute and try again.", { retry_after_seconds: 60 });
         const b = await req.json().catch(() => ({}));
         const category = String(b.category || "text").toLowerCase();
-        if (!(category in CREDIT_COSTS))
+        if (!(category in MINUTE_COSTS))
           return err(400, "invalid_category", "Category must be one of: text, document, image, audio, video.");
         const count = Math.min(50, Math.max(1, parseInt(b.count, 10) || 1));
-        const cost = CREDIT_COSTS[category] * count;
+        const cost = MINUTE_COSTS[category] * count;
         const tool = String(b.tool || "website-conversion").slice(0, 80);
         if ((user.credits ?? 0) < cost)
-          return err(402, "credits_exhausted",
-            `Not enough credits: this requires ${cost} credits, but your balance is ${user.credits ?? 0}. Please buy a credit pack or subscribe.`,
-            { credits_remaining: user.credits ?? 0, credit_cost: cost, upgrade: "/api/" });
+          return err(402, "minutes_exhausted",
+            `Not enough conversion minutes: this requires ${cost} minutes, but your balance is ${user.credits ?? 0}. Please upgrade your plan or top up minutes.`,
+            { minutes_remaining: user.credits ?? 0, minute_cost: cost,
+              credits_remaining: user.credits ?? 0, credit_cost: cost, upgrade: "/pricing/" });
         user.credits = (user.credits ?? 0) - cost;
         await saveUser(env, user);
         await env.KV.put(`credits_used:${user.hash}`,
           String((await creditsUsedOf(env, user.hash)) + cost));
         await logUsage(env, user.email, { tool, category, cost, status: "success", balance_after: user.credits, via: sess ? "website" : "api" });
-        return json({ ok: true, tool, category, count, credit_cost: cost, credits_remaining: user.credits });
+        return json({ ok: true, tool, category, count, minute_cost: cost, minutes_remaining: user.credits, credit_cost: cost, credits_remaining: user.credits });
       }
 
       // POST /v1/credits/refund {tool,category,count} — failed conversion:
       // credits are charged only on success; this records the refund in
       // history (status "refunded", cost 0) without touching the balance.
-      if (path === "/v1/credits/refund" && req.method === "POST") {
+      if ((path === "/v1/minutes/refund" || path === "/v1/credits/refund") && req.method === "POST") {
         const sess = await authSession(req, env);
         const user = sess?.user || await auth(req, env);
         if (!user) return err(401, "unauthorized", "Please log in or provide a valid Bearer API key.");
         const b = await req.json().catch(() => ({}));
         const category = String(b.category || "text").toLowerCase();
-        if (!(category in CREDIT_COSTS))
+        if (!(category in MINUTE_COSTS))
           return err(400, "invalid_category", "Category must be one of: text, document, image, audio, video.");
         const tool = String(b.tool || "website-conversion").slice(0, 80);
         await logUsage(env, user.email, { tool, category, cost: 0, status: "refunded",
           balance_after: user.credits ?? 0, via: sess ? "website" : "api" });
-        return json({ ok: true, status: "refunded", credit_cost: 0,
-          credits_remaining: user.credits ?? 0,
-          message: "Failed conversions are never charged. No credits were deducted." });
+        return json({ ok: true, status: "refunded", minute_cost: 0, credit_cost: 0,
+          minutes_remaining: user.credits ?? 0, credits_remaining: user.credits ?? 0,
+          message: "Failed conversions are never charged. No minutes were deducted." });
       }
 
       // POST /v1/keys  {email} -> free key (shown once)
@@ -577,7 +592,7 @@ async function handle(req, env) {
         const key = randomKey(), hash = await sha256Hex(key);
         await env.KV.put(`key:${hash}`, JSON.stringify({ email: e, name: "", plan: "free", credits: FREE_TRIAL_CREDITS, keyLast4: key.slice(-4), created: new Date().toISOString() }));
         await env.KV.put(`email:${e}`, hash);
-        return json({ api_key: key, plan: "free", credits: FREE_TRIAL_CREDITS,
+        return json({ api_key: key, plan: "free", minutes: SIGNUP_BONUS_MINUTES, credits: FREE_TRIAL_CREDITS,
           warning: "Please save this key now. Only its hash is stored, so it cannot be shown again." }, 201);
       }
 
@@ -588,9 +603,11 @@ async function handle(req, env) {
         return err(429, "rate_limited", `Rate limit exceeded: ${PLANS[user.plan].ratePerMin} requests per minute on the ${user.plan} plan. Please slow down and try again.`, { retry_after_seconds: 60 });
 
       if (path === "/v1/usage" && req.method === "GET") {
-        return json({ plan: user.plan, credits_remaining: user.credits ?? 0,
-          credits_used_total: await creditsUsedOf(env, user.hash),
-          credit_costs: CREDIT_COSTS });
+        const usedTotal = await creditsUsedOf(env, user.hash);
+        return json({ plan: user.plan, minutes_remaining: user.credits ?? 0,
+          minutes_used_total: usedTotal, minute_costs: MINUTE_COSTS,
+          credits_remaining: user.credits ?? 0, credits_used_total: usedTotal,
+          credit_costs: MINUTE_COSTS });
       }
 
       if (path === "/v1/keys/rotate" && req.method === "POST") {
@@ -606,24 +623,26 @@ async function handle(req, env) {
       if (path === "/v1/billing/upgrade" && req.method === "POST") {
         const b = await req.json().catch(() => ({}));
         let offer = null;
-        if (b.type === "pack") {
-          const pack = PACKS.find(x => x.id === b.pack);
-          if (pack) offer = { type: "pack", pack: pack.id, credits: pack.credits, price_inr: pack.priceInr };
-        } else if (b.type === "subscription") {
-          const sub = SUBSCRIPTIONS.find(x => x.credits === b.credits);
+        if (b.type === "topup" || b.type === "pack") {
+          const pack = TOPUPS.find(x => x.id === b.pack || x.id === b.topup);
+          if (pack) offer = { type: "topup", pack: pack.id, minutes: pack.minutes,
+            credits: pack.minutes, expires_days: pack.expiresDays, price_inr: pack.priceInr };
+        } else if (b.type === "plan" || b.type === "subscription") {
+          const sub = SUBSCRIPTIONS.find(x => x.plan === b.plan || x.minutes === b.minutes || x.minutes === b.credits);
           if (sub) {
             const yearly = b.billing === "yearly";
-            offer = { type: "subscription", credits_per_month: sub.credits,
+            offer = { type: "plan", plan: sub.plan, minutes_per_month: sub.minutes,
+              credits_per_month: sub.minutes,
               billing: yearly ? "yearly" : "monthly",
-              price_inr: yearly ? Math.round(sub.monthlyInr * 12 * 0.8) : sub.monthlyInr };
+              price_inr: yearly ? sub.monthlyInr * 10 : sub.monthlyInr };
           }
         }
         if (!offer) return err(400, "invalid_offer",
-          "Choose {type:'pack',pack:'payg_250|payg_1000|payg_3000'} or {type:'subscription',credits:500|1500|5000,billing:'monthly|yearly'}");
+          "Choose {type:'topup',pack:'topup_500|topup_1500|topup_4000'} or {type:'plan',plan:'basic|standard|pro',billing:'monthly|yearly'}");
         // Razorpay-ready placeholder: create order/subscription + webhook credit
         // top-up here once Razorpay account + KYC + webhook secret exist.
         return json({ status: "not_live", ...offer,
-          message: "Payments are not available yet. No charge has been made and no credits have been added." }, 501);
+          message: "Payments are not available yet. No charge has been made and no minutes have been added." }, 501);
       }
 
       if (path === "/v1/convert" && req.method === "POST") {
@@ -637,9 +656,10 @@ async function handle(req, env) {
         const from = (file.name.split(".").pop() || "").toLowerCase();
         const cost = creditCost(from, to);
         if ((user.credits ?? 0) < cost)
-          return err(402, "credits_exhausted",
-            `Not enough credits: this conversion costs ${cost} credits, but your balance is ${user.credits ?? 0}. Please buy a credit pack or subscribe.`,
-            { credits_remaining: user.credits ?? 0, credit_cost: cost, upgrade: "/v1/billing/upgrade" });
+          return err(402, "minutes_exhausted",
+            `Not enough conversion minutes: this conversion costs ${cost} minutes, but your balance is ${user.credits ?? 0}. Please upgrade your plan or top up minutes.`,
+            { minutes_remaining: user.credits ?? 0, minute_cost: cost,
+              credits_remaining: user.credits ?? 0, credit_cost: cost, upgrade: "/pricing/" });
         const pair = `${from}->${to}`;
         if (!SUPPORTED.includes(pair))
           return err(422, "unsupported_conversion",
@@ -659,9 +679,9 @@ async function handle(req, env) {
         await saveUser(env, user);
         await env.KV.put(`credits_used:${user.hash}`,
           String((await creditsUsedOf(env, user.hash)) + cost));
-        await logUsage(env, user.email, { tool: pair, category: cost >= 5 ? "video" : cost === 3 ? "audio" : cost === 2 ? "image" : "text", cost, status: "success", balance_after: user.credits, via: "api" });
-        return json({ job_id: id, status: "done", from, to, credit_cost: cost,
-          credits_remaining: user.credits,
+        await logUsage(env, user.email, { tool: pair, category: cost >= 3 ? "video" : cost === 2 ? "audio" : "text", cost, status: "success", balance_after: user.credits, via: "api" });
+        return json({ job_id: id, status: "done", from, to, minute_cost: cost,
+          minutes_remaining: user.credits, credit_cost: cost, credits_remaining: user.credits,
           download_url: `/v1/jobs/${id}/download` }, 201);
       }
 
