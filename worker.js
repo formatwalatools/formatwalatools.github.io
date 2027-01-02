@@ -91,7 +91,7 @@ export const ALLOWED_ORIGINS = [
 function applyCors(req, res) {
   const origin = req.headers.get("origin") || "";
   const headers = new Headers(res.headers);
-  if (ALLOWED_ORIGINS.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+  if (origin === "null" || ALLOWED_ORIGINS.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
     headers.set("access-control-allow-origin", origin);
     headers.set("vary", "Origin");
   } else if (origin) {
